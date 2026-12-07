@@ -2,6 +2,32 @@
 
 本仓库保存适配器源码和已经生成的数值缓存。原始四个 LeRobot v2.1 数据集（Parquet、RGB 视频、meta，约 44 GiB）需单独传到训练服务器；缓存不能代替原始数据。仓库不包含 T-Rex 官方代码或模型权重。
 
+## AB311 八卡全参训练
+
+在能访问六批 Sharpa 源数据的机器上执行。脚本将当前 Git 提交中的适配器打包到服务器的独立目录，并打印该目录。四批已有数据在服务器内复制，两批新增数据通过 rsync 上传。共享原始数据位于 `/mnt/data/train_platform/datasets/tomato_sharpa/tactile/ab311`。
+
+```bash
+SOURCE_ROOT="$HOME/company-remote-2/real/harvest-tomato/data/data-lerobot/sharpa" \
+SSH_TARGET=user@training-server SSH_PORT=26 \
+bash trex_sharpa_adapter/run_ab311.sh upload
+```
+
+进入脚本打印的服务器目录后执行：
+
+```bash
+tmux new-session -d -s ab311-smoke -c "$PWD" \
+  'bash trex_sharpa_adapter/run_ab311.sh prepare && { bash trex_sharpa_adapter/run_ab311.sh smoke-a; bash trex_sharpa_adapter/run_ab311.sh smoke-b; }'
+```
+
+`prepare` 从服务器的上游提交 `ba4047c` 安装补丁，核验 295 条训练轨迹与 16 条验证轨迹并使用新的 `prepared_sharpa_ab311`。在 `logs/smoke-*/` 查看 `exitcode` 和 `run.log`。A 使用每卡 batch 4、累积 4 次，B 使用每卡 batch 8、累积 2 次并启用梯度检查点。取退出码为 0 且 `MEASURED samples/s` 更高的一组，接近时复测。若因数值异常切换到 `SDPA_MATH=1`，请在同一后端下比较，并在正式命令中传入相同设置。
+
+```bash
+# A 胜出时使用 train-a，B 胜出时使用 train-b
+tmux new-session -d -s ab311-full -c "$PWD" 'bash trex_sharpa_adapter/run_ab311.sh train-a'
+```
+
+正式训练使用全局 batch 128、学习率 1e-4、weight decay 0.01、RGB 增强 0.15，共 8 轮，每轮保留权重。A198 属于本次训练划分，用于前伸诊断。独立评估使用留出轨迹。
+
 ## 内容
 
 - `trex_sharpa_adapter/`：适配器源码、FR3 名义模型、检查报告及训练脚本。
