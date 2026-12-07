@@ -115,36 +115,66 @@ PY
 fi
 
 test -s "$PREPARED_ROOT/stats_data.json"
-export NUM_PROCESSES=8 LEARNING_RATE=1e-4 WARMUP_RATES=0.03 WEIGHT_DECAY=0.01 RGB_AUG_STRENGTH=0.15
-export MAX_CKPTS=10 SAVE_FREQ=1 SAVE_STEPS=0 MAX_VAL_BATCHES=20
+export NUM_PROCESSES="${NUM_PROCESSES:-8}"
+case "$NUM_PROCESSES" in
+    8|4|2) scale=$((8 / NUM_PROCESSES)) ;;
+    *) echo "NUM_PROCESSES must be 8, 4, or 2" >&2; exit 2 ;;
+esac
+gpu_query=()
+if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+    gpu_query=(-i "$CUDA_VISIBLE_DEVICES")
+elif (( NUM_PROCESSES < 8 )); then
+    echo 'Set CUDA_VISIBLE_DEVICES to the chosen cards for a partial-node run' >&2
+    exit 2
+fi
+visible=$("$PY" -c 'import torch; print(torch.cuda.device_count())')
+if [[ "$visible" != "$NUM_PROCESSES" ]]; then
+    echo "Visible CUDA devices ($visible) must match NUM_PROCESSES ($NUM_PROCESSES)" >&2
+    exit 2
+fi
+
+export LEARNING_RATE=1e-4 WARMUP_RATES=0.03 WEIGHT_DECAY=0.01 RGB_AUG_STRENGTH=0.15
+export MAX_CKPTS=10 SAVE_FREQ=1 SAVE_STEPS=0
 export RUN_NAME="$(basename "$run")" OUTPUT_DIR="$work/outputs/ab311"
 case "$mode" in
-    *-a) export TRAIN_BSZ=4 GRAD_ACCUM=4 GRADIENT_CHECKPOINTING=0 ;;
-    *-b) export TRAIN_BSZ=8 GRAD_ACCUM=2 GRADIENT_CHECKPOINTING=1 ;;
+    *-a) export TRAIN_BSZ=4 GRAD_ACCUM=$((4 * scale)) GRADIENT_CHECKPOINTING=0 ;;
+    *-b) export TRAIN_BSZ=8 GRAD_ACCUM=$((2 * scale)) GRADIENT_CHECKPOINTING=1 ;;
 esac
 # Match the original server launcher's Python even when accelerate is installed globally.
 accelerate() { "$PY" -m accelerate.commands.accelerate_cli "$@"; }
 export -f accelerate
-echo "batch=$TRAIN_BSZ accum=$GRAD_ACCUM gc=$GRADIENT_CHECKPOINTING sdpa_math=${SDPA_MATH:-0}"
-nvidia-smi --query-gpu=index,name,memory.free --format=csv
+echo "gpus=$NUM_PROCESSES batch=$TRAIN_BSZ accum=$GRAD_ACCUM gc=$GRADIENT_CHECKPOINTING sdpa_math=${SDPA_MATH:-0}"
+nvidia-smi "${gpu_query[@]}" --query-gpu=index,name,memory.free --format=csv
 if [[ "$mode" == smoke-* ]]; then
-    export N_EPOCHS=1 MAX_TRAIN_BATCHES=20 VAL_FREQ=20 MAX_VAL_BATCHES=2
-    nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits -l 1 > "$run/gpu-mib.csv" &
+    export N_EPOCHS=1 MAX_TRAIN_BATCHES=$((20 * scale))
+    export VAL_FREQ="$MAX_TRAIN_BATCHES" MAX_VAL_BATCHES=$((2 * scale))
+    export SMOKE_WARMUP_BATCHES=$((4 * scale))
+    nvidia-smi "${gpu_query[@]}" --query-gpu=index,memory.used --format=csv,noheader,nounits -l 1 > "$run/gpu-mib.csv" &
     sampler=$!
     trap 'rc=$?; kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true; echo "$rc" > "$run/exitcode"' EXIT
     # Observe optimizer boundaries from line-buffered or carriage-return tqdm output.
     # The timing window ends before validation and checkpoint I/O.
-    bash "$adapter/train_sharpa_full.sh" 2>&1 | "$PY" -u "$adapter/measure_smoke.py"
+    if bash "$adapter/train_sharpa_full.sh" 2>&1 | "$PY" -u "$adapter/measure_smoke.py"; then
+        :
+    else
+        status=("${PIPESTATUS[@]}")
+        echo "Smoke failed (trainer=${status[0]}, metrics=${status[1]}). See $run/run.log." >&2
+        exit 1
+    fi
     awk -F, '$2+0>peak {peak=$2+0} END {print "Peak sampled GPU memory:", peak, "MiB"}' "$run/gpu-mib.csv"
-    ckpt="$OUTPUT_DIR/trex_sharpa_tomato/$RUN_NAME/checkpoint-0-20"
+    ckpt="$OUTPUT_DIR/trex_sharpa_tomato/$RUN_NAME/checkpoint-0-$MAX_TRAIN_BATCHES"
     "$PY" "$adapter/check_deploy_checkpoint.py" --checkpoint "$ckpt"
-    "$PY" - "$ckpt/training_args.json" "$GRAD_ACCUM" <<'PY'
+    "$PY" - "$ckpt/training_args.json" "$GRAD_ACCUM" "$MAX_TRAIN_BATCHES" "$NUM_PROCESSES" <<'PY'
 import json, sys
 a = json.load(open(sys.argv[1]))
-assert (a["effective_batch_size"], a["global_step"], a["opt_step"]) == (128,20,20//int(sys.argv[2]))
+accum, batches, devices = map(int, sys.argv[2:])
+assert (a["effective_batch_size"], a["global_step"], a["opt_step"]) == (128, batches, batches // accum)
+assert a["num_processes"] == devices
 PY
 else
-    export N_EPOCHS=8 MAX_TRAIN_BATCHES=0 VAL_FREQ=500
+    # Preserve the original A/B validation cadence and global validation sample budget.
+    export N_EPOCHS=8 MAX_TRAIN_BATCHES=0 VAL_FREQ=$((500 * scale))
+    export MAX_VAL_BATCHES=$((20 * scale))
     bash "$adapter/train_sharpa_full.sh"
     ckpts=("$OUTPUT_DIR/trex_sharpa_tomato/$RUN_NAME"/checkpoint-*)
     test "${#ckpts[@]}" -eq 8

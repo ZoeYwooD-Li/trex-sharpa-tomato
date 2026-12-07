@@ -1,9 +1,14 @@
-"""Relay training output and time microbatches 5–20 of the AB311 smoke."""
+"""Relay training output and time the steady-state window of the AB311 smoke."""
 import math
 import os
 import re
 import sys
 import time
+
+warmup_batches = int(os.environ["SMOKE_WARMUP_BATCHES"])
+total_batches = int(os.environ["MAX_TRAIN_BATCHES"])
+last_step = total_batches - 1
+val_pattern = re.compile(rb"\[Val step=%d\] act=(\S+) tac=(\S+)" % last_step)
 
 buffer = b""
 started = None
@@ -18,7 +23,7 @@ while True:
     records = re.split(br"[\r\n]", buffer + part)
     buffer = records.pop()
     for rec in records:
-        val = re.search(br"\[Val step=19\] act=(\S+) tac=(\S+)", rec)
+        val = val_pattern.search(rec)
         if val:
             if not all(math.isfinite(float(x)) for x in val.groups()):
                 raise ValueError("Nonfinite validation loss")
@@ -29,13 +34,13 @@ while True:
         loss = re.search(br"\bloss=([^,\] ]+)", rec)
         if loss is None or not math.isfinite(float(loss[1])):
             raise ValueError("Missing or nonfinite training loss")
-        if int(step[1]) == 3 and started is None:
+        if int(step[1]) == warmup_batches - 1 and started is None:
             started = now
-        if int(step[1]) == 19 and started is not None and duration is None:
+        if int(step[1]) == last_step and started is not None and duration is None:
             duration = now - started
 if not validated:
-    sys.exit("Missing finite validation at microbatch 20; inspect run.log")
+    sys.exit(f"Missing finite validation at microbatch {total_batches}; inspect run.log")
 if not duration or duration <= 0:
     sys.exit("Missing timed steps in smoke log; inspect run.log")
-n = 16 * int(os.environ["NUM_PROCESSES"]) * int(os.environ["TRAIN_BSZ"])
-print(f"\nMEASURED samples/s={n/duration:.2f} ({n} examples in {duration:.3f}s)")
+examples = (total_batches - warmup_batches) * int(os.environ["NUM_PROCESSES"]) * int(os.environ["TRAIN_BSZ"])
+print(f"\nMEASURED samples/s={examples/duration:.2f} ({examples} examples in {duration:.3f}s)")

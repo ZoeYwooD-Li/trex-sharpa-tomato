@@ -26,6 +26,8 @@ tmux new-session -d -s ab311-smoke -c "$PWD" \
 tmux new-session -d -s ab311-full -c "$PWD" 'bash trex_sharpa_adapter/run_ab311.sh train-a'
 ```
 
+少卡时为 smoke 和正式训练命令传入相同的 `NUM_PROCESSES` 和 `CUDA_VISIBLE_DEVICES`。例如四张空闲卡为 0–3 时使用 `NUM_PROCESSES=4 CUDA_VISIBLE_DEVICES=0,1,2,3 bash trex_sharpa_adapter/run_ab311.sh smoke-a`。四卡 A/B 分别累积 8/4 次。两卡 A/B 分别累积 16/8 次。smoke 分别跑 40 或 80 个微批次，仍检查 5/10 次更新。验证间隔及每次验证的样本预算按卡数换算。
+
 正式训练使用全局 batch 128、学习率 1e-4、weight decay 0.01、RGB 增强 0.15，共 8 轮，每轮保留权重。A198 属于本次训练划分，用于前伸诊断。独立评估使用留出轨迹。
 
 ## 内容
