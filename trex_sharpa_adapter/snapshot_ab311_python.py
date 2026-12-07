@@ -16,7 +16,7 @@ from packaging.utils import canonicalize_name
 
 TRAINING_PACKAGES = """
 torch torchvision accelerate deepspeed transformers datasets wandb pyarrow
-opencv-python numpy pillow av einops safetensors setuptools tqdm
+opencv-python numpy pillow av einops safetensors setuptools timm tqdm
 """.split()
 
 

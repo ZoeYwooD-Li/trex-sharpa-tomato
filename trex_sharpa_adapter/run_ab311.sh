@@ -80,6 +80,8 @@ if [[ "$mode" == prepare ]]; then
     "$PY" "$adapter/test_sharpa_lora.py"
     bash -n "$adapter/train_sharpa_full.sh"
     "$PY" -m py_compile "$TREX_ROOT/scripts/train.py"
+    "$PY" "$TREX_ROOT/scripts/train.py" --help >/dev/null
+    "$PY" -c 'import qwen_vla.sharpa_dataset; from tactile_vqvae.models.tactile_vqvae import TactileVQVAE'
     "$PY" - "$adapter" "$shared/ab311" <<'PY'
 import json, sys
 from pathlib import Path
