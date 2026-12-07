@@ -34,6 +34,7 @@ bash "$(dirname "$0")/train_sharpa.sh" \
   --max_ckpts "${MAX_CKPTS:-12}" \
   --learning_rate "${LEARNING_RATE:-1e-4}" \
   --warmup_rates "${WARMUP_RATES:-0.03}" \
+  --weight_decay "${WEIGHT_DECAY:-0.0}" \
   --train_bsz_per_gpu "$TRAIN_BSZ" \
   --gradient_accumulation_steps "$GRAD_ACCUM" \
   --val_freq "${VAL_FREQ:-20}" \
