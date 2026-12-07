@@ -39,6 +39,10 @@ class SharpaDataset(TRexLeRobotDataset):
         for name in ('use_tactile_vec','use_tactile_deform','use_tactile_vqvae','use_robot_state'):
             setattr(self,name,bool(getattr(config,name,0)))
         self.vqvae_window=int(getattr(config,'vqvae_window',16))
+        self.rgb_aug_strength=float(getattr(config,'rgb_aug_strength',0.0))
+        if not 0.0 <= self.rgb_aug_strength <= 0.5:
+            raise ValueError(f'rgb_aug_strength must be in [0.0, 0.5], got {self.rgb_aug_strength}')
+        self._is_train=True
         self.has_wrist=self.has_tactile=self.has_deform=True
         block=self.stats_data['rlbench']
         for prefix,key in [('action','action'),('state','state'),('tacf6','tactile_f6')]:
@@ -107,6 +111,36 @@ class SharpaDataset(TRexLeRobotDataset):
             frames[index]=torch.from_numpy(rgb.copy()).permute(2,0,1).float()/255.
         return [frames[i] for i in indices]
 
+    @staticmethod
+    def _augment_rgb(tensor: torch.Tensor, strength: float) -> torch.Tensor:
+        """Photometric-only RGB augmentation (brightness/contrast/saturation/WB).
+
+        Applies a single sampled color transform across all leading dimensions
+        (e.g. [1 + n_flare_steps, 3, H, W]) so FLARE future head frames stay
+        photometrically consistent with the current head frame while preserving
+        exact 3D pixel geometry (no crop/flip/rotation).
+        """
+        if strength <= 0.0:
+            return tensor
+        s = float(strength)
+        # Uniform factors in [1-s, 1+s] using torch RNG (seeded per worker).
+        u = torch.empty(6, dtype=torch.float32).uniform_(-1.0, 1.0)
+        brightness = 1.0 + s * float(u[0])
+        contrast = 1.0 + s * float(u[1])
+        saturation = 1.0 + s * float(u[2])
+        wb = (1.0 + 0.5 * s * u[3:6]).view(*([1] * (tensor.ndim - 3)), 3, 1, 1)
+
+        x = tensor * brightness
+        mean = x.mean(dim=(-2, -1), keepdim=True)
+        x = (x - mean) * contrast + mean
+        luma_w = torch.tensor([0.299, 0.587, 0.114], dtype=x.dtype, device=x.device).view(
+            *([1] * (tensor.ndim - 3)), 3, 1, 1
+        )
+        gray = (x * luma_w).sum(dim=-3, keepdim=True)
+        x = (x - gray) * saturation + gray
+        x = x * wb.to(dtype=x.dtype, device=x.device)
+        return x.clamp_(0.0, 1.0)
+
     def __getitem__(self,index):
         if index<0:index+=len(self)
         if not 0<=index<len(self):raise IndexError(index)
@@ -117,14 +151,21 @@ class SharpaDataset(TRexLeRobotDataset):
         hist=np.maximum(frame-np.arange(self.vqvae_window-1,-1,-1),start)
         desired=[frame]+[frame+(k+1)*self.flare_stride for k in range(self.n_flare_steps)]
         future=[min(i,end-1) for i in desired]
+        head_imgs=torch.stack(self._video_frames(ep['videos']['head'],future))
+        wrist_r_img=self._video_frames(ep['videos']['wrist_right'],[frame])[0]
+        wrist_l_img=self._video_frames(ep['videos']['wrist_left'],[frame])[0]
+        if self._is_train and self.rgb_aug_strength > 0.0:
+            head_imgs=self._augment_rgb(head_imgs, self.rgb_aug_strength)
+            wrist_r_img=self._augment_rgb(wrist_r_img, self.rgb_aug_strength)
+            wrist_l_img=self._augment_rgb(wrist_l_img, self.rgb_aug_strength)
         item={KEY_ACTION:torch.from_numpy(action_chunk(data,frame,end)),
               KEY_STATE:torch.from_numpy(data['state'][frame]),
               KEY_ACTION_ABS:torch.from_numpy(data['action_abs'][frame]),
               KEY_TACF6:torch.from_numpy(data['f6'][hist].copy()),
-              KEY_HEAD:torch.stack(self._video_frames(ep['videos']['head'],future)),
+              KEY_HEAD:head_imgs,
               KEY_HEAD+'_is_pad':torch.tensor([i>=end for i in desired]),
-              KEY_WRIST_R:self._video_frames(ep['videos']['wrist_right'],[frame])[0],
-              KEY_WRIST_L:self._video_frames(ep['videos']['wrist_left'],[frame])[0],
+              KEY_WRIST_R:wrist_r_img,
+              KEY_WRIST_L:wrist_l_img,
               'task':ep['task']}
         if self.use_tactile_deform:item.update(self._deforms(ep,frame))
         return item
@@ -136,6 +177,6 @@ class SharpaDataset(TRexLeRobotDataset):
             raise ValueError(f'Use the prepared split: --val_ratio {expected} --seed {self.manifest["seed"]}')
         episodes=[ep for ep in self.all_episodes if ep['split']=='val']
         if not episodes:raise ValueError('Prepared manifest has no validation sources')
-        val=copy.copy(self);val._select(episodes)
+        val=copy.copy(self);val._is_train=False;val._select(episodes)
         self.accelerator.print(f'[Sharpa] {len(self.episodes)} train / {len(episodes)} val episodes, grouped by source recording')
         return val
