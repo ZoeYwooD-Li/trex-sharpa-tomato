@@ -10,7 +10,7 @@ shared="/mnt/data/train_platform/datasets/tomato_sharpa/tactile"
 export PREPARED_ROOT="$work/data/prepared_sharpa_ab311"
 export TREX_ROOT="$job/T-Rex"
 export ORIGIN_MODEL_PATH="$work/checkpoints/qwen3vl_2b" RESUME_CHECKPOINT="$work/checkpoints/trex_midtrain"
-export PY="$work/scratch/trex_full_env/bin/python"
+export PY="${AB311_PYTHON:-$work/scratch/trex_full_env/bin/python}"
 export OMP_NUM_THREADS=4 TRITON_CACHE_DIR="${TMPDIR:-/tmp}/triton_cache_$USER"
 mode=${1:-help}
 
