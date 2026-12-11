@@ -141,6 +141,94 @@ class URDFFK:
 def pose9(T):
     return np.concatenate([T[:,:3,3],T[:,:3,0],T[:,:3,1]],axis=-1).astype(np.float32)
 
+F6_BASELINE_MODES = ('none', 'initial_median', 'unloaded_or_initial')
+
+def episode_deform_max(path):
+    """Stream Parquet row-groups to compute per-frame max deformation [N, 10] uint8.
+
+    Returns None if any deformation column is absent (e.g. minimal synthetic fixtures).
+    """
+    pf = pq.ParquetFile(path)
+    names = set(pf.schema_arrow.names)
+    if not all(col in names for col in DEFORM_SOURCE):
+        return None
+    chunks = []
+    for rg in range(pf.num_row_groups):
+        table = pf.read_row_group(rg, columns=DEFORM_SOURCE)
+        per_finger = [dense_column(table[col], np.uint8).max(axis=(1, 2)) for col in DEFORM_SOURCE]
+        chunks.append(np.stack(per_finger, axis=1))
+    return np.concatenate(chunks, axis=0) if chunks else np.zeros((0, len(DEFORM_SOURCE)), dtype=np.uint8)
+
+def _contiguous_true_runs(mask, min_run):
+    runs = []
+    start = None
+    for idx, val in enumerate(mask):
+        if val:
+            if start is None:
+                start = idx
+        elif start is not None:
+            if idx - start >= min_run:
+                runs.append((start, idx))
+            start = None
+    if start is not None and len(mask) - start >= min_run:
+        runs.append((start, len(mask)))
+    return runs
+
+def zero_f6_episode(f6, mode='none', deform_max=None, window=15, deform_thresh=10, min_run=10, early_frames=150):
+    """Per-episode, per-finger F6 zeroing relative to unloaded or t=0 baseline.
+
+    Modes:
+      - 'none': legacy raw F6 (baseline = 0).
+      - 'initial_median': subtract median of [0:min(N, window)] per finger.
+      - 'unloaded_or_initial': prefer earliest contiguous unloaded window
+        (deform_max <= deform_thresh, length >= min_run) starting within early_frames;
+        else longest unloaded window in the episode; else fallback to initial_median.
+    """
+    if mode not in F6_BASELINE_MODES:
+        raise ValueError(f'Unsupported f6_baseline_mode={mode!r}; expected one of {F6_BASELINE_MODES}')
+    f6 = np.asarray(f6, dtype=np.float32)
+    n = f6.shape[0]
+    baseline = np.zeros((10, 6), dtype=np.float32)
+    sources = ['none'] * 10
+    flags = [[] for _ in range(10)]
+    if mode == 'none' or n == 0:
+        return f6.copy(), baseline, sources, flags
+
+    win = max(1, min(int(window), n))
+    cap = max(win, 30)
+    for fi in range(10):
+        if mode == 'initial_median' or deform_max is None:
+            baseline[fi] = np.median(f6[:win, fi, :], axis=0).astype(np.float32)
+            sources[fi] = f'initial_median[0:{win}]'
+            if mode == 'unloaded_or_initial' and deform_max is None:
+                flags[fi].append('NO_DEFORM_COLUMN_FALLBACK')
+            continue
+
+        dcol = np.asarray(deform_max[:, fi])
+        if dcol[0] > deform_thresh:
+            flags[fi].append('FRAME0_LOADED')
+        runs = _contiguous_true_runs(dcol <= deform_thresh, int(min_run))
+        early = [r for r in runs if r[0] < int(early_frames)]
+        if early:
+            a, b = early[0]
+            end = min(b, a + cap)
+            baseline[fi] = np.median(f6[a:end, fi, :], axis=0).astype(np.float32)
+            sources[fi] = f'early_unloaded[{a}:{end}]'
+        elif runs:
+            a, b = max(runs, key=lambda r: r[1] - r[0])
+            baseline[fi] = np.median(f6[a:b, fi, :], axis=0).astype(np.float32)
+            sources[fi] = f'longest_unloaded[{a}:{b}]'
+            flags[fi].append('NO_EARLY_UNLOADED_WINDOW')
+        else:
+            baseline[fi] = np.median(f6[:win, fi, :], axis=0).astype(np.float32)
+            sources[fi] = f'initial_median_fallback[0:{win}]'
+            flags[fi].append('PERSISTENT_DEFORM_FALLBACK')
+
+    zeroed = (f6 - baseline[None, :, :]).astype(np.float32)
+    if not np.isfinite(zeroed).all():
+        raise ValueError('Nonfinite values after F6 baseline zeroing')
+    return zeroed, baseline, sources, flags
+
 def convert_numeric(raw, info, fks, hand_order=HAND, hand_scale=1., wrench_scale=None):
     states=raw['observation.state']; actions=raw['action']
     out={'f6':raw['f6'].copy(), 'original_ns':raw['audit.original_timestamp_ns']}
@@ -195,4 +283,9 @@ def validate_config(config):
     scale=np.asarray(config.get('wrench_scale',[1]*6),dtype=float)
     if scale.shape != (6,) or not np.isfinite(scale).all() or np.any(scale==0):
         raise ValueError('wrench_scale must contain 6 finite nonzero values')
+    f6_mode = config.get('f6_baseline_mode', 'none')
+    if f6_mode not in F6_BASELINE_MODES:
+        raise ValueError(f'Unsupported f6_baseline_mode={f6_mode!r}; expected one of {F6_BASELINE_MODES}')
+    if int(config.get('f6_baseline_window', 15)) < 1:
+        raise ValueError('f6_baseline_window must be >= 1')
     return fks

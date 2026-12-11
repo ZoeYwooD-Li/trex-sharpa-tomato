@@ -87,10 +87,15 @@ def check(ckpt: Path) -> dict:
     for key in ("mask", "q01", "q99"):
         require(len(block["tactile_f6"][key]) == 60, f"Tactile F6 {key} is not 10x6")
 
+    f6_mode = metadata.get("f6_baseline_mode", "none")
+    require(f6_mode in ("none", "initial_median", "unloaded_or_initial"),
+            f"Unsupported adapter_metadata.f6_baseline_mode={f6_mode!r}")
+
     return {
         "checkpoint": str(ckpt), "model_bytes": size,
         "checkpoint_kind": kind, "lora_rank": rank,
         "action_shape": [16, 62], "tactile_f6_shape": [10, 6],
+        "f6_baseline_mode": f6_mode,
         "cameras": metadata["cameras"], "arm_tip": "link8",
         "processor": str(ckpt / "processor"),
     }

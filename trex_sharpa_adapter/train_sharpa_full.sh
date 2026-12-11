@@ -33,10 +33,13 @@ bash "$(dirname "$0")/train_sharpa.sh" \
   --save_steps "${SAVE_STEPS:-0}" \
   --max_ckpts "${MAX_CKPTS:-12}" \
   --learning_rate "${LEARNING_RATE:-1e-4}" \
+  --min_lr_ratio "${MIN_LR_RATIO:-0.0}" \
   --warmup_rates "${WARMUP_RATES:-0.03}" \
   --weight_decay "${WEIGHT_DECAY:-0.0}" \
   --train_bsz_per_gpu "$TRAIN_BSZ" \
   --gradient_accumulation_steps "$GRAD_ACCUM" \
   --val_freq "${VAL_FREQ:-20}" \
   --max_val_batches "${MAX_VAL_BATCHES:-8}" \
+  --val_windows_per_episode "${VAL_WINDOWS_PER_EPISODE:-0}" \
+  --save_best_ckpts "${SAVE_BEST_CKPTS:-1}" \
   "$@"

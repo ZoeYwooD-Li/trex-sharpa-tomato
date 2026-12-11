@@ -61,21 +61,91 @@ def install(repo: Path) -> None:
         "from qwen_vla.sharpa_lora import inject_lora, save_lora\n",
         "LoRA import")
     source = replace_once(source,
-        'def save_checkpoint(model, processor, accelerator, args, epoch, global_step, stats_data):',
-        'def save_checkpoint(model, processor, accelerator, args, epoch, global_step, stats_data, opt_step=None):',
-        "save_checkpoint opt_step arg")
+        'def save_checkpoint(model, processor, accelerator, args, epoch, global_step, stats_data):\n'
+        '    save_dir = os.path.join(args.output_dir, f"checkpoint-{epoch}-{global_step}")\n'
+        '\n'
+        '    if accelerator.is_main_process:\n'
+        '        ckpts = [f for f in os.listdir(args.output_dir) if f.startswith("checkpoint-")]\n'
+        '        if args.max_ckpts > 0 and len(ckpts) >= args.max_ckpts:\n'
+        '            oldest = min(ckpts, key=lambda f: os.path.getctime(os.path.join(args.output_dir, f)))\n'
+        '            shutil.rmtree(os.path.join(args.output_dir, oldest))\n'
+        '\n'
+        '        os.makedirs(save_dir, exist_ok=True)',
+        'def save_checkpoint(model, processor, accelerator, args, epoch, global_step, stats_data,\n'
+        '                    opt_step=None, save_name=None, best_metrics=None, link_model_from=None):\n'
+        '    is_best = bool(save_name)\n'
+        '    final_dir = os.path.join(args.output_dir, save_name if is_best else f"checkpoint-{epoch}-{global_step}")\n'
+        '    save_dir = os.path.join(args.output_dir, f".tmp-{save_name}") if is_best else final_dir\n'
+        '\n'
+        '    if accelerator.is_main_process:\n'
+        '        if is_best:\n'
+        '            if os.path.exists(save_dir):\n'
+        '                shutil.rmtree(save_dir)\n'
+        '        else:\n'
+        '            ckpts = [f for f in os.listdir(args.output_dir) if f.startswith("checkpoint-")]\n'
+        '            if args.max_ckpts > 0 and len(ckpts) >= args.max_ckpts:\n'
+        '                oldest = min(ckpts, key=lambda f: os.path.getctime(os.path.join(args.output_dir, f)))\n'
+        '                shutil.rmtree(os.path.join(args.output_dir, oldest))\n'
+        '\n'
+        '        os.makedirs(save_dir, exist_ok=True)',
+        "save_checkpoint best/opt_step support",
+        previous=(
+            'def save_checkpoint(model, processor, accelerator, args, epoch, global_step, stats_data, opt_step=None):\n'
+            '    save_dir = os.path.join(args.output_dir, f"checkpoint-{epoch}-{global_step}")\n'
+            '\n'
+            '    if accelerator.is_main_process:\n'
+            '        ckpts = [f for f in os.listdir(args.output_dir) if f.startswith("checkpoint-")]\n'
+            '        if args.max_ckpts > 0 and len(ckpts) >= args.max_ckpts:\n'
+            '            oldest = min(ckpts, key=lambda f: os.path.getctime(os.path.join(args.output_dir, f)))\n'
+            '            shutil.rmtree(os.path.join(args.output_dir, oldest))\n'
+            '\n'
+            '        os.makedirs(save_dir, exist_ok=True)'
+        ))
     source = replace_once(source,
         '        sd = accelerator.get_state_dict(model)\n'
         '        torch.save(sd, os.path.join(save_dir, "model.pt"))',
         '        if args.lora_rank > 0:\n'
         '            save_lora(accelerator.unwrap_model(model), save_dir, args.lora_config)\n'
         '        else:\n'
-        '            sd = accelerator.get_state_dict(model)\n'
-        '            torch.save(sd, os.path.join(save_dir, "model.pt"))',
-        "checkpoint storage")
+        '            dst_model_pt = os.path.join(save_dir, "model.pt")\n'
+        '            linked = False\n'
+        '            if link_model_from and os.path.isfile(link_model_from):\n'
+        '                try:\n'
+        '                    os.link(link_model_from, dst_model_pt)\n'
+        '                    linked = True\n'
+        '                except OSError:\n'
+        '                    linked = False\n'
+        '            if not linked:\n'
+        '                sd = accelerator.get_state_dict(model)\n'
+        '                torch.save(sd, dst_model_pt)',
+        "checkpoint storage",
+        previous=(
+            '        if args.lora_rank > 0:\n'
+            '            save_lora(accelerator.unwrap_model(model), save_dir, args.lora_config)\n'
+            '        else:\n'
+            '            sd = accelerator.get_state_dict(model)\n'
+            '            torch.save(sd, os.path.join(save_dir, "model.pt"))',
+        ))
+    source = replace_once(source,
+        '    accelerator.wait_for_everyone()\n'
+        '    logger.info(f"Checkpoint {epoch}-{global_step} saved.")',
+        '        if best_metrics is not None:\n'
+        '            with open(os.path.join(save_dir, "best_metrics.json"), "w") as bf:\n'
+        '                json.dump(best_metrics, bf, indent=2)\n'
+        '        if is_best:\n'
+        '            if os.path.exists(final_dir):\n'
+        '                shutil.rmtree(final_dir)\n'
+        '            os.replace(save_dir, final_dir)\n'
+        '\n'
+        '    accelerator.wait_for_everyone()\n'
+        '    ckpt_label = save_name if is_best else f"{epoch}-{global_step}"\n'
+        '    logger.info(f"Checkpoint {ckpt_label} saved.")',
+        "save_checkpoint atomic best swap")
     source = replace_once(source,
         '                "model_path": args.model_path,',
         '                "model_path": args.model_path,\n'
+        '                "resume_checkpoint": getattr(args, "resume_checkpoint", ""),\n'
+        '                "resume_source": getattr(args, "resume_source", ""),\n'
         '                "lora_rank": args.lora_rank,\n'
         '                "lora_alpha": args.lora_alpha,\n'
         '                "lora_dropout": args.lora_dropout,\n'
@@ -96,14 +166,42 @@ def install(repo: Path) -> None:
         '                ),\n'
         '                "sdpa_math": int(getattr(args, "sdpa_math", 0)),\n'
         '                "rgb_aug_strength": float(getattr(args, "rgb_aug_strength", 0.0)),\n'
+        '                "val_windows_per_episode": int(getattr(args, "val_windows_per_episode", 0)),\n'
+        '                "best_tag": save_name,\n'
         '                "epoch": epoch,\n'
         '                "global_step": global_step,\n'
         '                "opt_step": opt_step,',
         "checkpoint training args",
-        previous='                "model_path": args.model_path,\n'
-                 '                "lora_rank": args.lora_rank,\n'
-                 '                "lora_alpha": args.lora_alpha,\n'
-                 '                "lora_dropout": args.lora_dropout,')
+        previous=(
+            '                "model_path": args.model_path,\n'
+            '                "lora_rank": args.lora_rank,\n'
+            '                "lora_alpha": args.lora_alpha,\n'
+            '                "lora_dropout": args.lora_dropout,\n'
+            '                "learning_rate": args.learning_rate,\n'
+            '                "min_lr_ratio": args.min_lr_ratio,\n'
+            '                "warmup_rates": args.warmup_rates,\n'
+            '                "weight_decay": args.weight_decay,\n'
+            '                "n_epochs": args.n_epochs,\n'
+            '                "train_bsz_per_gpu": args.train_bsz_per_gpu,\n'
+            '                "gradient_accumulation_steps": accelerator.gradient_accumulation_steps,\n'
+            '                "num_processes": accelerator.num_processes,\n'
+            '                "effective_batch_size": (\n'
+            '                    args.train_bsz_per_gpu * accelerator.num_processes * accelerator.gradient_accumulation_steps\n'
+            '                ),\n'
+            '                "gradient_checkpointing": (\n'
+            '                    int(getattr(args, "gradient_checkpointing", 0)) if args.lora_rank == 0\n'
+            '                    else int(getattr(args, "lora_gradient_checkpointing", 1))\n'
+            '                ),\n'
+            '                "sdpa_math": int(getattr(args, "sdpa_math", 0)),\n'
+            '                "rgb_aug_strength": float(getattr(args, "rgb_aug_strength", 0.0)),\n'
+            '                "epoch": epoch,\n'
+            '                "global_step": global_step,\n'
+            '                "opt_step": opt_step,',
+            '                "model_path": args.model_path,\n'
+            '                "lora_rank": args.lora_rank,\n'
+            '                "lora_alpha": args.lora_alpha,\n'
+            '                "lora_dropout": args.lora_dropout,',
+        ))
     source = replace_once(source,
         '        self.world_size   = dist.get_world_size()',
         '        self.world_size   = dist.get_world_size() if dist.is_initialized() else 1',
@@ -208,16 +306,238 @@ def install(repo: Path) -> None:
             '    )',
         ))
     source = replace_once(source,
+        '    val_act = torch.tensor(0.0, device=device)\n'
+        '    val_tac = torch.tensor(0.0, device=device)\n'
+        '    val_flare = torch.tensor(0.0, device=device)\n'
+        '    n_val = 0',
+        '    val_act = torch.tensor(0.0, dtype=torch.float64, device=device)\n'
+        '    val_tac = torch.tensor(0.0, dtype=torch.float64, device=device)\n'
+        '    val_cnt = torch.tensor(0.0, dtype=torch.float64, device=device)\n'
+        '    real_act = torch.tensor(0.0, dtype=torch.float64, device=device)\n'
+        '    real_tac = torch.tensor(0.0, dtype=torch.float64, device=device)\n'
+        '    real_cnt = torch.tensor(0.0, dtype=torch.float64, device=device)\n'
+        '    sim_act = torch.tensor(0.0, dtype=torch.float64, device=device)\n'
+        '    sim_tac = torch.tensor(0.0, dtype=torch.float64, device=device)\n'
+        '    sim_cnt = torch.tensor(0.0, dtype=torch.float64, device=device)',
+        "validation per-domain counters")
+    source = replace_once(source,
+        '            v_act = raw_model.final_layer(hidden[:, act_start:act_start + chunk, :])\n'
+        '            loss_act = nn.MSELoss()(v_act, target)\n'
+        '\n'
+        '            fe = fast_embeds if n_fast > 0 else None\n'
+        '            se = state_embeds if n_state > 0 else None\n'
+        '            ahat_noise = torch.randn_like(batch["noisy_actions"])',
+        '            v_act = raw_model.final_layer(hidden[:, act_start:act_start + chunk, :])\n'
+        '            loss_act_vec = (v_act.float() - target.float()).pow(2).mean(dim=(1, 2))\n'
+        '\n'
+        '            fe = fast_embeds if n_fast > 0 else None\n'
+        '            se = state_embeds if n_state > 0 else None\n'
+        '            if "val_ahat_noise" in batch and batch["val_ahat_noise"] is not None:\n'
+        '                ahat_noise = batch["val_ahat_noise"].to(\n'
+        '                    device=batch["noisy_actions"].device, dtype=batch["noisy_actions"].dtype)\n'
+        '            else:\n'
+        '                ahat_noise = torch.randn_like(batch["noisy_actions"])',
+        "validation deterministic ahat noise and per-sample action loss")
+    source = replace_once(source,
+        '            loss_tac = nn.MSELoss()(v_pred_r, v_target_r)\n'
+        '        else:\n'
+        '            # Stage-1 / tactile-free validation: action expert only.\n'
+        '            full_embeds = torch.cat([\n'
+        '                slow_embeds_ext, fast_embeds, state_embeds, timesteps, noisy_actions,\n'
+        '            ], dim=1)\n'
+        '            L_total = full_embeds.shape[1]\n'
+        '            outputs = model.model(\n'
+        '                inputs_embeds=full_embeds, position_ids=pos_ids,\n'
+        '                attention_mask=batch["attention_mask"], use_cache=False,\n'
+        '                output_hidden_states=use_flare,\n'
+        '                latent_indexes=torch.arange(0, L_latent, device=full_embeds.device),\n'
+        '                action_indexes=torch.arange(L_latent, L_total, device=full_embeds.device),\n'
+        '                tactile_indexes=torch.arange(0, 0, device=full_embeds.device))\n'
+        '            hidden = outputs.last_hidden_state\n'
+        '            act_start = L_latent + n_fast + n_state + 1\n'
+        '            v_act = raw_model.final_layer(hidden[:, act_start:act_start + chunk, :])\n'
+        '            loss_act = nn.MSELoss()(v_act, target)\n'
+        '            loss_tac = 0.0\n'
+        '\n'
+        '        val_act += loss_act.item()\n'
+        '        val_tac += (loss_tac.item() if torch.is_tensor(loss_tac) else loss_tac)\n'
+        '        n_val += 1\n'
+        '\n'
+        '    for t in [val_act, val_tac, val_flare]:\n'
+        '        if dist.is_initialized():\n'
+        '            dist.all_reduce(t, op=dist.ReduceOp.SUM)\n'
+        '    ws = dist.get_world_size() if dist.is_initialized() else 1\n'
+        '    denom = ws * max(n_val, 1)\n'
+        '\n'
+        '    model.train()\n'
+        '    return {\n'
+        '        "val/action_loss": val_act.item() / denom,\n'
+        '        "val/tactile_loss": val_tac.item() / denom,\n'
+        '    }',
+        '            loss_tac_vec = (v_pred_r.float() - v_target_r.float()).pow(2).mean(dim=(1, 2))\n'
+        '        else:\n'
+        '            # Stage-1 / tactile-free validation: action expert only.\n'
+        '            full_embeds = torch.cat([\n'
+        '                slow_embeds_ext, fast_embeds, state_embeds, timesteps, noisy_actions,\n'
+        '            ], dim=1)\n'
+        '            L_total = full_embeds.shape[1]\n'
+        '            outputs = model.model(\n'
+        '                inputs_embeds=full_embeds, position_ids=pos_ids,\n'
+        '                attention_mask=batch["attention_mask"], use_cache=False,\n'
+        '                output_hidden_states=use_flare,\n'
+        '                latent_indexes=torch.arange(0, L_latent, device=full_embeds.device),\n'
+        '                action_indexes=torch.arange(L_latent, L_total, device=full_embeds.device),\n'
+        '                tactile_indexes=torch.arange(0, 0, device=full_embeds.device))\n'
+        '            hidden = outputs.last_hidden_state\n'
+        '            act_start = L_latent + n_fast + n_state + 1\n'
+        '            v_act = raw_model.final_layer(hidden[:, act_start:act_start + chunk, :])\n'
+        '            loss_act_vec = (v_act.float() - target.float()).pow(2).mean(dim=(1, 2))\n'
+        '            loss_tac_vec = torch.zeros_like(loss_act_vec)\n'
+        '\n'
+        '        val_act += loss_act_vec.sum().double()\n'
+        '        val_tac += loss_tac_vec.sum().double()\n'
+        '        val_cnt += float(loss_act_vec.shape[0])\n'
+        '        dom_ids = batch.get("val_domain_ids")\n'
+        '        if dom_ids is not None:\n'
+        '            dom_ids = dom_ids.to(device=loss_act_vec.device)\n'
+        '            real_m = (dom_ids == 0)\n'
+        '            sim_m = (dom_ids == 1)\n'
+        '            if real_m.any():\n'
+        '                real_act += loss_act_vec[real_m].sum().double()\n'
+        '                real_tac += loss_tac_vec[real_m].sum().double()\n'
+        '                real_cnt += float(real_m.sum().item())\n'
+        '            if sim_m.any():\n'
+        '                sim_act += loss_act_vec[sim_m].sum().double()\n'
+        '                sim_tac += loss_tac_vec[sim_m].sum().double()\n'
+        '                sim_cnt += float(sim_m.sum().item())\n'
+        '\n'
+        '    for t in [val_act, val_tac, val_cnt, real_act, real_tac, real_cnt, sim_act, sim_tac, sim_cnt]:\n'
+        '        if dist.is_initialized():\n'
+        '            dist.all_reduce(t, op=dist.ReduceOp.SUM)\n'
+        '    denom = max(val_cnt.item(), 1.0)\n'
+        '    out_m = {\n'
+        '        "val/action_loss": val_act.item() / denom,\n'
+        '        "val/tactile_loss": val_tac.item() / denom,\n'
+        '        "val/n_samples": int(round(val_cnt.item())),\n'
+        '    }\n'
+        '    if real_cnt.item() > 0:\n'
+        '        out_m["val/real_action_loss"] = real_act.item() / real_cnt.item()\n'
+        '        out_m["val/real_tactile_loss"] = real_tac.item() / real_cnt.item()\n'
+        '        out_m["val/real_n"] = int(round(real_cnt.item()))\n'
+        '    if sim_cnt.item() > 0:\n'
+        '        out_m["val/sim_action_loss"] = sim_act.item() / sim_cnt.item()\n'
+        '        out_m["val/sim_tactile_loss"] = sim_tac.item() / sim_cnt.item()\n'
+        '        out_m["val/sim_n"] = int(round(sim_cnt.item()))\n'
+        '\n'
+        '    model.train()\n'
+        '    return out_m',
+        "validation per-domain aggregation")
+    source = replace_once(source,
+        '        val_dataloader = DataLoader(\n'
+        '            val_dataset, batch_size=args.train_bsz_per_gpu, shuffle=False,\n'
+        '            drop_last=True, collate_fn=val_dataset.collate_fn,\n'
+        '            num_workers=2, pin_memory=True)',
+        '        val_dataloader = DataLoader(\n'
+        '            val_dataset, batch_size=args.train_bsz_per_gpu, shuffle=False,\n'
+        '            drop_last=(getattr(args, "val_windows_per_episode", 0) <= 0),\n'
+        '            collate_fn=val_dataset.collate_fn,\n'
+        '            num_workers=2, pin_memory=True)',
+        "validation drop_last for stratified windows")
+    source = replace_once(source,
         '    global_step = 0\n'
         '    T_per_frame = args.n_flare_tokens_per_frame',
         '    global_step = 0\n'
         '    opt_step = 0\n'
         '    last_saved_step = -1\n'
+        '    best_val_act = float("inf")\n'
+        '    best_val_tac = float("inf")\n'
+        '    best_val_joint = float("inf")\n'
         '    T_per_frame = args.n_flare_tokens_per_frame',
         "periodic checkpoint state",
-        previous='    global_step = 0\n'
-                 '    last_saved_step = -1\n'
-                 '    T_per_frame = args.n_flare_tokens_per_frame')
+        previous=(
+            '    global_step = 0\n'
+            '    opt_step = 0\n'
+            '    last_saved_step = -1\n'
+            '    T_per_frame = args.n_flare_tokens_per_frame',
+            '    global_step = 0\n'
+            '    last_saved_step = -1\n'
+            '    T_per_frame = args.n_flare_tokens_per_frame',
+        ))
+    source = replace_once(source,
+        '                if accelerator.is_main_process:\n'
+        '                    accelerator.print(\n'
+        '                        f"  [Val step={global_step}] "\n'
+        '                        f"act={val_m[\'val/action_loss\']:.6f} "\n'
+        '                        f"tac={val_m[\'val/tactile_loss\']:.6f}")\n'
+        '                    wandb.log(val_m, step=global_step)',
+        '                if accelerator.is_main_process:\n'
+        '                    extra_parts = []\n'
+        '                    if "val/real_action_loss" in val_m:\n'
+        '                        extra_parts.append(\n'
+        '                            f"real(n={val_m[\'val/real_n\']}): "\n'
+        '                            f"act={val_m[\'val/real_action_loss\']:.6f} "\n'
+        '                            f"tac={val_m[\'val/real_tactile_loss\']:.6f}")\n'
+        '                    if "val/sim_action_loss" in val_m:\n'
+        '                        extra_parts.append(\n'
+        '                            f"sim(n={val_m[\'val/sim_n\']}): "\n'
+        '                            f"act={val_m[\'val/sim_action_loss\']:.6f} "\n'
+        '                            f"tac={val_m[\'val/sim_tactile_loss\']:.6f}")\n'
+        '                    extra_txt = (" | " + " | ".join(extra_parts)) if extra_parts else ""\n'
+        '                    accelerator.print(\n'
+        '                        f"  [Val step={global_step + 1} opt={opt_step}] "\n'
+        '                        f"all(n={val_m.get(\'val/n_samples\', 0)}): "\n'
+        '                        f"act={val_m[\'val/action_loss\']:.6f} "\n'
+        '                        f"tac={val_m[\'val/tactile_loss\']:.6f}{extra_txt}")\n'
+        '                    wandb.log(val_m, step=global_step)\n'
+        '                if getattr(args, "save_best_ckpts", 1):\n'
+        '                    use_real_sel = ("val/real_action_loss" in val_m)\n'
+        '                    sel_src = "val/real" if use_real_sel else "val/all"\n'
+        '                    act_s = float(val_m["val/real_action_loss"] if use_real_sel else val_m["val/action_loss"])\n'
+        '                    tac_s = float(val_m["val/real_tactile_loss"] if use_real_sel else val_m["val/tactile_loss"])\n'
+        '                    jnt_s = act_s + tac_s\n'
+        '                    flags = torch.tensor([0, 0, 0], dtype=torch.int64, device=torch.cuda.current_device())\n'
+        '                    if accelerator.is_main_process:\n'
+        '                        if act_s < best_val_act:\n'
+        '                            best_val_act = act_s\n'
+        '                            flags[0] = 1\n'
+        '                        if tac_s < best_val_tac:\n'
+        '                            best_val_tac = tac_s\n'
+        '                            flags[1] = 1\n'
+        '                        if jnt_s < best_val_joint:\n'
+        '                            best_val_joint = jnt_s\n'
+        '                            flags[2] = 1\n'
+        '                    if dist.is_initialized():\n'
+        '                        dist.broadcast(flags, src=0)\n'
+        '                    best_specs = [\n'
+        '                        (int(flags[0].item()), "best-action", f"{sel_src}_action_loss", act_s),\n'
+        '                        (int(flags[1].item()), "best-tactile", f"{sel_src}_tactile_loss", tac_s),\n'
+        '                        (int(flags[2].item()), "best-joint", f"{sel_src}_joint_loss", jnt_s),\n'
+        '                    ]\n'
+        '                    step_model_pt = None\n'
+        '                    for trig, btag, mname, mval in best_specs:\n'
+        '                        if trig:\n'
+        '                            accelerator.wait_for_everyone()\n'
+        '                            save_checkpoint(\n'
+        '                                model, processor, accelerator, args,\n'
+        '                                epoch, global_step + 1, dataset.stats_data,\n'
+        '                                opt_step=opt_step, save_name=btag,\n'
+        '                                link_model_from=step_model_pt,\n'
+        '                                best_metrics={\n'
+        '                                    "best_tag": btag,\n'
+        '                                    "score_source": sel_src,\n'
+        '                                    "metric_name": mname,\n'
+        '                                    "metric_value": mval,\n'
+        '                                    "epoch": epoch,\n'
+        '                                    "global_step": global_step + 1,\n'
+        '                                    "opt_step": opt_step,\n'
+        '                                    "val_metrics": val_m,\n'
+        '                                },\n'
+        '                            )\n'
+        '                            if step_model_pt is None:\n'
+        '                                cand_pt = os.path.join(args.output_dir, btag, "model.pt")\n'
+        '                                if os.path.isfile(cand_pt):\n'
+        '                                    step_model_pt = cand_pt',
+        "validation best checkpoint tracking")
     source = replace_once(source,
         '        model, optimizer, dataloader, val_dataloader, lr_scheduler = accelerator.prepare(\n'
         '            model, optimizer, dataloader, val_dataloader, lr_scheduler)\n'
@@ -320,8 +640,17 @@ def install(repo: Path) -> None:
         '    parser.add_argument("--save_freq", type=int, default=50)',
         '    parser.add_argument("--save_freq", type=int, default=50)\n'
         '    parser.add_argument("--save_steps", type=int, default=0, '
-        'help="Save every N training batches; 0 disables periodic saves")',
-        "periodic checkpoint option")
+        'help="Save every N training batches; 0 disables periodic saves")\n'
+        '    parser.add_argument("--val_windows_per_episode", type=int, default=0, '
+        'help="Fixed evenly-spaced windows per val episode (0=legacy full val)")\n'
+        '    parser.add_argument("--save_best_ckpts", type=int, default=1, '
+        'help="1: maintain protected best-action / best-tactile / best-joint checkpoints")',
+        "periodic checkpoint option",
+        previous=(
+            '    parser.add_argument("--save_freq", type=int, default=50)\n'
+            '    parser.add_argument("--save_steps", type=int, default=0, '
+            'help="Save every N training batches; 0 disables periodic saves")',
+        ))
 
     new_step_tail = (
         '            if accelerator.sync_gradients:\n'

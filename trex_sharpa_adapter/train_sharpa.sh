@@ -24,7 +24,7 @@ accelerate launch --config_file "${ACCELERATE_CONFIG}" --num_processes "${NUM_PR
   --cascaded_total_steps 10 --cascaded_split_step 6 --cascaded_tactile_dropout 0.1 --cascaded_loss_weight 1.0 \
   --use_flare 1 --n_flare_tokens_per_frame 4 --n_flare_steps 8 --flare_loss_weight 0.5 \
   --flare_frame_stride 4 --flare_layer_index -1 --image_size 384 288 \
-  --n_epochs 100 --save_freq 50 --learning_rate 1e-4 --min_lr_ratio 0 --weight_decay 0 \
+  --n_epochs 100 --save_freq 50 --learning_rate 1e-4 --min_lr_ratio "${MIN_LR_RATIO:-0}" --weight_decay 0 \
   --train_bsz_per_gpu "${TRAIN_BSZ:?Set per-GPU batch size}" \
   --gradient_accumulation_steps "${GRAD_ACCUM:-1}" --seed 42 \
   --val_ratio 0.05 --val_freq 500 --max_val_batches 30 "$@"

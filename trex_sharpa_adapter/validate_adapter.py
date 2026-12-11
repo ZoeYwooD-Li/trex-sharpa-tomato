@@ -99,7 +99,42 @@ def prepare_test():
         expected=1. if train[0]['group']=='g0' else 2.
         np.testing.assert_allclose(stats['rlbench']['tactile_f6']['mean'],expected)
         assert np.asarray(stats['rlbench']['action']['q01']).shape==(16,62)
-    return 'passed (synthetic source fixtures; grouped split, training-only stats, [16,62] quantiles)'
+        # Verify per-episode F6 baseline zeroing modes (initial_median & unloaded_or_initial)
+        f6_synth = np.zeros((40, 10, 6), dtype=np.float32)
+        dc = np.arange(60, dtype=np.float32).reshape(10, 6) * 0.25 + 1.0
+        f6_synth[:] = dc[None, :, :]
+        f6_synth[20:, :, :] += 2.0
+        dmax = np.zeros((40, 10), dtype=np.uint8)
+        dmax[20:, :] = 120
+        # Finger 5: loaded at frame 0..14, unloaded at 15..29 -> should pick unloaded [15:30]
+        dmax[:15, 5] = 180
+        dmax[15:30, 5] = 0
+        f6_synth[:15, 5, :] = dc[5] + 5.0
+        f6_synth[15:30, 5, :] = dc[5]
+        # Finger 7: persistent bright spot (always > 10) -> should fallback cleanly to initial median
+        dmax[:, 7] = 150
+        z_none, b_none, _, _ = zero_f6_episode(f6_synth, mode='none')
+        np.testing.assert_allclose(z_none, f6_synth)
+        np.testing.assert_allclose(b_none, 0.0)
+        z_init, b_init, src_init, _ = zero_f6_episode(f6_synth, mode='initial_median', window=15)
+        np.testing.assert_allclose(b_init[0], dc[0], atol=1e-5)
+        np.testing.assert_allclose(z_init[:15, 0], 0.0, atol=1e-5)
+        np.testing.assert_allclose(z_init[20:, 0], 2.0, atol=1e-5)
+        assert src_init[0] == 'initial_median[0:15]'
+        z_unl, b_unl, src_unl, flg_unl = zero_f6_episode(f6_synth, mode='unloaded_or_initial', deform_max=dmax, window=15, deform_thresh=10, min_run=10, early_frames=30)
+        np.testing.assert_allclose(b_unl[0], dc[0], atol=1e-5)
+        np.testing.assert_allclose(b_unl[5], dc[5], atol=1e-5)
+        assert 'FRAME0_LOADED' in flg_unl[5] and src_unl[5].startswith('early_unloaded[15:')
+        assert 'PERSISTENT_DEFORM_FALLBACK' in flg_unl[7]
+        # Also test prepare() with f6_baseline_mode='initial_median' zeroes constant bias to 0
+        cfg_z = {**config, 'f6_baseline_mode': 'initial_median', 'f6_baseline_window': 10}
+        (tmp/'config_zero.json').write_text(json.dumps(cfg_z))
+        prepare(tmp/'config_zero.json', tmp/'prepared_zero')
+        stats_z = read_json(tmp/'prepared_zero/stats_data.json')
+        meta_z = read_json(tmp/'prepared_zero/adapter_metadata.json')
+        np.testing.assert_allclose(stats_z['rlbench']['tactile_f6']['mean'], 0.0, atol=1e-6)
+        assert meta_z['f6_baseline_mode'] == 'initial_median'
+    return 'passed (synthetic source fixtures; grouped split, training-only stats, [16,62] quantiles, F6 baseline zeroing)'
 
 def smoke(upstream, root, out):
     import cv2, torch

@@ -1,0 +1,70 @@
+{
+  "dataset_roots": [
+    "/mnt/data/train_platform/datasets/tomato_sharpa/tactile/ab311/A/54_120_data_lerobot",
+    "/mnt/data/train_platform/datasets/tomato_sharpa/tactile/ab311/A/121_430_data_lerobot",
+    "/mnt/data/train_platform/datasets/tomato_sharpa/tactile/ab311/A/444_513_data_lerobot",
+    "/mnt/data/train_platform/datasets/tomato_sharpa/tactile/ab311/B/56_106_data_lerobot",
+    "/mnt/data/train_platform/datasets/tomato_sharpa/tactile/ab311/B/130_423_data_lerobot",
+    "/mnt/data/train_platform/datasets/tomato_sharpa/tactile/ab311/B/446_510_data_lerobot",
+    "/mnt/data/train_platform/datasets/tomato_sharpa/tactile/sim_replay30_20261209"
+  ],
+  "cameras": {
+    "head": "cam0",
+    "wrist_right": "cam1",
+    "wrist_left": "cam2"
+  },
+  "arms": {
+    "left": {
+      "urdf": "robot/dual_fr3_kinematics.urdf",
+      "base_link": "left_fr3v2_link0",
+      "tip_link": "left_fr3v2_link8",
+      "joint_names": [
+        "left_fr3v2_joint1",
+        "left_fr3v2_joint2",
+        "left_fr3v2_joint3",
+        "left_fr3v2_joint4",
+        "left_fr3v2_joint5",
+        "left_fr3v2_joint6",
+        "left_fr3v2_joint7"
+      ]
+    },
+    "right": {
+      "urdf": "robot/dual_fr3_kinematics.urdf",
+      "base_link": "right_fr3v2_link0",
+      "tip_link": "right_fr3v2_link8",
+      "joint_names": [
+        "right_fr3v2_joint1",
+        "right_fr3v2_joint2",
+        "right_fr3v2_joint3",
+        "right_fr3v2_joint4",
+        "right_fr3v2_joint5",
+        "right_fr3v2_joint6",
+        "right_fr3v2_joint7"
+      ]
+    }
+  },
+  "hand_scale": 1.0,
+  "wrench_scale": [
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+  ],
+  "f6_baseline_mode": "unloaded_or_initial",
+  "f6_baseline_window": 15,
+  "f6_deform_thresh": 10,
+  "f6_unloaded_min_run": 10,
+  "f6_early_frames": 150,
+  "gap_factor": 1.5,
+  "seed": 42,
+  "val_ratio": 0.05,
+  "stratify_by_domain": true,
+  "val_sim_groups": [
+    "sim_mother::095_614"
+  ],
+  "stats_max_frames": 25000,
+  "prepare_workers": 8,
+  "action_reference": "per-arm link8 flange; mixed real AB311 (311 eps) + Newton sim_replay30_20261209 (30 eps) with per-episode unloaded/t=0 F6 baseline zeroing"
+}

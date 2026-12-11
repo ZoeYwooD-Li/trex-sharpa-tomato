@@ -42,6 +42,9 @@ class SharpaDataset(TRexLeRobotDataset):
         self.rgb_aug_strength=float(getattr(config,'rgb_aug_strength',0.0))
         if not 0.0 <= self.rgb_aug_strength <= 0.5:
             raise ValueError(f'rgb_aug_strength must be in [0.0, 0.5], got {self.rgb_aug_strength}')
+        self.val_windows_per_episode=int(getattr(config,'val_windows_per_episode',0))
+        self._val_samples=None
+        self._val_noise_seed=int(getattr(config,'seed',42))+100003
         self._is_train=True
         self.has_wrist=self.has_tactile=self.has_deform=True
         block=self.stats_data['rlbench']
@@ -70,6 +73,8 @@ class SharpaDataset(TRexLeRobotDataset):
         return value
 
     def __len__(self):
+        if self._val_samples is not None:
+            return len(self._val_samples)
         return self.ends[-1] if self.ends else 0
 
     def _arrays(self, ep):
@@ -144,8 +149,12 @@ class SharpaDataset(TRexLeRobotDataset):
     def __getitem__(self,index):
         if index<0:index+=len(self)
         if not 0<=index<len(self):raise IndexError(index)
-        ei=bisect.bisect_right(self.ends,index)
-        frame=index-(self.ends[ei-1] if ei else 0); ep=self.episodes[ei]
+        if self._val_samples is not None:
+            ei,frame=self._val_samples[index]
+        else:
+            ei=bisect.bisect_right(self.ends,index)
+            frame=index-(self.ends[ei-1] if ei else 0)
+        ep=self.episodes[ei]
         start,end=next((a,b) for a,b in ep['segments'] if a<=frame<b)
         data=self._arrays(ep)
         hist=np.maximum(frame-np.arange(self.vqvae_window-1,-1,-1),start)
@@ -158,6 +167,9 @@ class SharpaDataset(TRexLeRobotDataset):
             head_imgs=self._augment_rgb(head_imgs, self.rgb_aug_strength)
             wrist_r_img=self._augment_rgb(wrist_r_img, self.rgb_aug_strength)
             wrist_l_img=self._augment_rgb(wrist_l_img, self.rgb_aug_strength)
+        domain_str=ep.get('domain')
+        if domain_str is None:
+            domain_str='sim' if 'sim_' in str(ep.get('source_root','')) or str(ep.get('group','')).startswith('sim_') else 'real'
         item={KEY_ACTION:torch.from_numpy(action_chunk(data,frame,end)),
               KEY_STATE:torch.from_numpy(data['state'][frame]),
               KEY_ACTION_ABS:torch.from_numpy(data['action_abs'][frame]),
@@ -166,9 +178,50 @@ class SharpaDataset(TRexLeRobotDataset):
               KEY_HEAD+'_is_pad':torch.tensor([i>=end for i in desired]),
               KEY_WRIST_R:wrist_r_img,
               KEY_WRIST_L:wrist_l_img,
-              'task':ep['task']}
+              'task':ep['task'],
+              '_domain_id':1 if domain_str=='sim' else 0,
+              '_sample_key':(ei,int(frame))}
         if self.use_tactile_deform:item.update(self._deforms(ep,frame))
         return item
+
+    def collate_fn(self, batch):
+        if self._is_train:
+            return super().collate_fn(batch)
+        # Fixed flow-matching noise for validation so every val_step compares identical (t, eps, ahat_noise).
+        domain_ids=torch.tensor([int(x.get('_domain_id',0)) for x in batch],dtype=torch.long)
+        sample_keys=tuple(x.get('_sample_key',(i,0)) for i,x in enumerate(batch))
+        acc=self._val_noise_seed
+        for ei,fr in sample_keys:
+            acc=((acc*1315423911)^(int(ei)*2654435761)^int(fr)) & 0x7fffffff
+        batch_seed=acc
+        rng_state=torch.get_rng_state()
+        try:
+            torch.manual_seed(batch_seed)
+            out=super().collate_fn(batch)
+            out['val_ahat_noise']=torch.randn_like(out['noisy_actions'])
+        finally:
+            torch.set_rng_state(rng_state)
+        out['val_domain_ids']=domain_ids
+        return out
+
+    @staticmethod
+    def _build_stratified_val_samples(episodes, windows_per_episode):
+        per_ep=[]
+        for ei,ep in enumerate(episodes):
+            valid=[f for a,b in ep['segments'] for f in range(a,b)]
+            if not valid:
+                continue
+            m=min(len(valid),int(windows_per_episode))
+            idxs=np.linspace(0,len(valid)-1,m,dtype=int)
+            per_ep.append([(ei,int(valid[k])) for k in idxs])
+        # Interleave episodes round-robin so every prefix spans ALL held-out recordings.
+        samples=[]
+        max_len=max((len(v) for v in per_ep),default=0)
+        for slot in range(max_len):
+            for seq in per_ep:
+                if slot < len(seq):
+                    samples.append(seq[slot])
+        return samples
 
     def create_val_split(self,val_ratio=.05,seed=42):
         # Split is fixed BEFORE normalization during prepare. Never split frames.
@@ -178,5 +231,14 @@ class SharpaDataset(TRexLeRobotDataset):
         episodes=[ep for ep in self.all_episodes if ep['split']=='val']
         if not episodes:raise ValueError('Prepared manifest has no validation sources')
         val=copy.copy(self);val._is_train=False;val._select(episodes)
-        self.accelerator.print(f'[Sharpa] {len(self.episodes)} train / {len(episodes)} val episodes, grouped by source recording')
+        if self.val_windows_per_episode > 0:
+            val._val_samples=self._build_stratified_val_samples(episodes,self.val_windows_per_episode)
+        else:
+            val._val_samples=None
+        n_real=sum(1 for e in episodes if e.get('domain','real')!='sim')
+        n_sim=len(episodes)-n_real
+        extra=f', stratified={len(val._val_samples)} fixed windows ({self.val_windows_per_episode}/ep)' if val._val_samples is not None else ''
+        self.accelerator.print(
+            f'[Sharpa] {len(self.episodes)} train / {len(episodes)} val episodes '
+            f'(val: {n_real} real + {n_sim} sim{extra}), grouped by source recording')
         return val
